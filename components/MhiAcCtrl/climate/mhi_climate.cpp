@@ -7,6 +7,13 @@ namespace mhi {
 
 static const char* TAG = "mhi.climate";
 
+// ESPHome only gained a defrosting action in newer releases; show idle on older ones
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026,3,0)
+static const climate::ClimateAction MHI_ACTION_DEFROST = climate::CLIMATE_ACTION_DEFROSTING;
+#else
+static const climate::ClimateAction MHI_ACTION_DEFROST = climate::CLIMATE_ACTION_IDLE;
+#endif
+
 void MhiClimate::setup() {
     this->power_ = power_off;
     this->current_temperature = NAN;
@@ -39,6 +46,40 @@ void MhiClimate::dump_config() {
     ESP_LOGCONFIG(TAG, "MHI Climate", this);  
 }
 
+climate::ClimateAction MhiClimate::determine_action_() {
+    switch (this->mode) {
+    case climate::CLIMATE_MODE_OFF:
+        return climate::CLIMATE_ACTION_OFF;
+    case climate::CLIMATE_MODE_FAN_ONLY:
+        return climate::CLIMATE_ACTION_FAN;
+    case climate::CLIMATE_MODE_DRY:
+        return this->compressor_running_ ? climate::CLIMATE_ACTION_DRYING : climate::CLIMATE_ACTION_IDLE;
+    case climate::CLIMATE_MODE_COOL:
+        return this->compressor_running_ ? climate::CLIMATE_ACTION_COOLING : climate::CLIMATE_ACTION_IDLE;
+    case climate::CLIMATE_MODE_HEAT:
+        if (this->defrosting_)
+            return MHI_ACTION_DEFROST;
+        return this->compressor_running_ ? climate::CLIMATE_ACTION_HEATING : climate::CLIMATE_ACTION_IDLE;
+    default: {
+        // Auto: the direction is not decoded, so infer it from room temperature vs
+        // setpoint. Within 1 degree keep the last direction to avoid flapping.
+        if (!this->compressor_running_)
+            return climate::CLIMATE_ACTION_IDLE;
+        float diff = this->current_temperature - this->target_temperature;
+        bool have_direction = this->action == climate::CLIMATE_ACTION_COOLING ||
+                              this->action == climate::CLIMATE_ACTION_HEATING;
+        if (isnan(diff) || (have_direction && fabsf(diff) < 1.0f))
+            return have_direction ? this->action : climate::CLIMATE_ACTION_IDLE;
+        return diff >= 0 ? climate::CLIMATE_ACTION_COOLING : climate::CLIMATE_ACTION_HEATING;
+    }
+    }
+}
+
+void MhiClimate::publish_with_action_() {
+    this->action = this->determine_action_();
+    this->publish_state();
+}
+
 void MhiClimate::update_status(ACStatus status, int value) {
 
     static int mode_tmp = 0xff;
@@ -49,7 +90,7 @@ void MhiClimate::update_status(ACStatus status, int value) {
     if (this->power_ == power_off) {
         // Workaround for status after reboot
         this->mode = climate::CLIMATE_MODE_OFF;
-        this->publish_state();
+        this->publish_with_action_();
     }
 
     switch (status) {
@@ -63,7 +104,7 @@ void MhiClimate::update_status(ACStatus status, int value) {
             // output_P(status, PSTR(TOPIC_MODE), PSTR(PAYLOAD_MODE_OFF));
             this->power_ = power_off;
             this->mode = climate::CLIMATE_MODE_OFF;
-            this->publish_state();
+            this->publish_with_action_();
         }
         break;
     case status_mode:
@@ -97,7 +138,7 @@ void MhiClimate::update_status(ACStatus status, int value) {
         default:
             ESP_LOGD(TAG, "unknown status mode value %i", value);
         }
-        this->publish_state();
+        this->publish_with_action_();
         break;
     case status_fan:
         switch (value) {
@@ -117,7 +158,7 @@ void MhiClimate::update_status(ACStatus status, int value) {
             this->fan_mode = climate::CLIMATE_FAN_AUTO;
             break;
         }
-        this->publish_state();
+        this->publish_with_action_();
         break;
     case status_vanes:
         // Vanes Up Down, also known as Vertical
@@ -153,7 +194,7 @@ void MhiClimate::update_status(ACStatus status, int value) {
 
         }
         this->vanes_pos_state_ = value;
-        this->publish_state();
+        this->publish_with_action_();
         break;
     case status_vanesLR:
         if (this->vanes_pos_state_ == vanes_swing) {
@@ -192,12 +233,12 @@ void MhiClimate::update_status(ACStatus status, int value) {
 
         }
         this->vanesLR_pos_state_ = value;
-        this->publish_state();
+        this->publish_with_action_();
         break;
     case status_troom:
         // Calculate the temperature and apply the offset for 0.5°C steps
         this->current_temperature = ((value - 61) / 4.0) - this->temperature_offset_;
-        this->publish_state();
+        this->publish_with_action_();
         break;
 
     case status_tsetpoint: {
@@ -218,9 +259,18 @@ void MhiClimate::update_status(ACStatus status, int value) {
         ESP_LOGI(TAG, "Remote setpoint change detected. Updating target to %.1f", ac_setpoint);
         this->target_temperature = ac_setpoint;
         this->temperature_offset_ = 0.0;
-        this->publish_state();
+        this->publish_with_action_();
         break;
     }
+    case opdata_comp:
+        // Same scaling as the compressor_frequency sensor. 0 = compressor stopped
+        this->compressor_running_ = (highByte(value) * 25.6f + 0.1f * lowByte(value)) > 0.5f;
+        this->publish_with_action_();
+        break;
+    case opdata_defrost:
+        this->defrosting_ = value != 0;
+        this->publish_with_action_();
+        break;
     default:
         // skip these values as they are not used currently
         break;
@@ -331,7 +381,7 @@ void MhiClimate::control(const climate::ClimateCall& call) {
         this->platform_->set_vanes(vanes_); // Set vanes to swing
     }
 
-    this->publish_state();
+    this->publish_with_action_();
 }
 
 
@@ -339,7 +389,7 @@ void MhiClimate::control(const climate::ClimateCall& call) {
 #if ESPHOME_VERSION_CODE >= VERSION_CODE(2025, 11, 0)
 climate::ClimateTraits MhiClimate::traits() {
     auto traits = climate::ClimateTraits();
-    traits.add_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE);
+    traits.add_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE | climate::CLIMATE_SUPPORTS_ACTION);
     traits.set_supported_modes({ climate::CLIMATE_MODE_OFF, climate::CLIMATE_MODE_HEAT_COOL, climate::CLIMATE_MODE_COOL, climate::CLIMATE_MODE_HEAT, climate::CLIMATE_MODE_DRY,climate::CLIMATE_MODE_FAN_ONLY });
     traits.set_visual_min_temperature(this->minimum_temperature_);
     traits.set_visual_max_temperature(this->maximum_temperature_);
@@ -352,6 +402,7 @@ climate::ClimateTraits MhiClimate::traits() {
 climate::ClimateTraits MhiClimate::traits() {
     auto traits = climate::ClimateTraits();
     traits.set_supports_current_temperature(true);
+    traits.set_supports_action(true);
     traits.set_supported_modes({ CLIMATE_MODE_OFF, CLIMATE_MODE_HEAT_COOL, CLIMATE_MODE_COOL, CLIMATE_MODE_HEAT, CLIMATE_MODE_DRY, CLIMATE_MODE_FAN_ONLY });
     traits.set_supports_two_point_target_temperature(false);
     traits.set_visual_min_temperature(this->minimum_temperature_);

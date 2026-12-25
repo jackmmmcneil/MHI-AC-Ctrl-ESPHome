@@ -25,6 +25,10 @@ protected:
     void update_status(ACStatus status, int value) override;
 
 private:
+    climate::ClimateAction determine_action_();
+    void publish_with_action_();
+    bool compressor_running_{false};
+    bool defrosting_{false};
     bool temperature_offset_enabled_{false};
     float temperature_offset_{0.0};
     float minimum_temperature_{18.0f};
